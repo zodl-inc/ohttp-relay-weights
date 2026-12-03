@@ -12,7 +12,16 @@ network with a file relay-weights/<network>.json and a public key keys/<network>
   5. append one line to log.jsonl on branch signing-log and push it,
   6. only then publish the block.
 
-Standard library only, plus the aws CLI, git and openssl. Nothing about the
+Then, once the v1 block of every network is done, each network that keys/v2.json enables gets
+the v2 block (README.md, "Format v2"): the same weights, seq and validity in a binary
+transcript, signed twice, with the Ed25519 key and with the network's ML-DSA-87 key; both
+signatures and the assembled block are verified locally, logged, and only then published. The
+v1 path never loads or depends on anything of v2 (scripts/mldsa.py is imported only in the v2
+phase): a v2 failure of one network affects neither the v1 blocks nor the v2 block of the
+other network, and makes the run exit non-zero after all other work is done.
+
+Standard library only (ML-DSA-87 verification: scripts/mldsa.py), plus the aws CLI, git and
+openssl. Nothing about the
 deployment (key, role, storage, relay list) is printed: command output is captured, and
 values that must exist in memory are masked in the Actions log.
 """
@@ -20,6 +29,7 @@ values that must exist in memory are masked in the Actions log.
 import base64
 import binascii
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -29,6 +39,29 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+
+
+def _load_sibling(name):
+    """Import scripts/<name>.py by path: the job runs with python3 -I, which keeps the script's
+    directory (and the working directory) off sys.path."""
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_mldsa = None
+
+
+def mldsa():
+    """scripts/mldsa.py, loaded on first use: only the v2 phase needs it, so a missing or broken
+    file can fail v2 but never the v1 blocks."""
+    global _mldsa
+    if _mldsa is None:
+        _mldsa = _load_sibling("mldsa")
+    return _mldsa
+
 
 DOMAIN = b"zodl-ohttp-relay-weights-v1"
 NETWORKS = ("mainnet", "testnet")
@@ -40,6 +73,25 @@ SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 TRIGGERS = {"push": "merge", "schedule": "schedule"}
 LOG_BRANCH = "signing-log"
 LOG_FILE = "log.jsonl"
+
+# v2 block (README.md, "Format v2").
+DOMAIN_V2 = b"zodl-ohttp-relay-weights-v2"
+RELAY_SET_V2 = b"zodl-ohttp-relay-set-v2"
+MAGIC_V2 = b"ZOHTTPW2"
+MAX_RELAYS_V2 = 16
+# Which networks sign v2, and with which key pair and key generation (README.md, "Format v2").
+V2_CONFIG = os.path.join("keys", "v2.json")
+ALG_ED25519 = 0x01
+# Pure ML-DSA-87 (FIPS 204), hedged, context DOMAIN_V2: the signer is given mu (FIPS 204
+# Algorithm 2 line 10), so the signature verifies with ML-DSA.Verify(pk, transcript, sig,
+# DOMAIN_V2). This is the only profile this signer produces or accepts; 0x04 (the same key
+# over a context-prefixed message, without mu) is reserved and refused here.
+ALG_MLDSA87 = 0x03
+MLDSA87_PUBLIC_KEY_BYTES = 2592
+MLDSA87_SIGNATURE_BYTES = 4627
+U64_MAX = (1 << 64) - 1
+# Clock skew allowed when a v2 block's validity window is checked.
+V2_SKEW = 300
 
 
 class Refused(Exception):
@@ -183,18 +235,188 @@ def validity(seq):
 
 
 def read_pub(path):
-    text = open(path, encoding="ascii").read().strip()
+    with open(path, encoding="ascii") as f:
+        text = f.read().strip()
     if not re.fullmatch(r"[0-9a-f]{64}", text):
         raise Refused(f"{path} must hold 64 lower-case hex characters")
     return bytes.fromhex(text)
 
 
-def last_seq(log_path, network, now):
-    """Highest logged seq of the network. A malformed line, or a seq more than 60 s ahead of
-    now, stops signing: the log must be repaired first."""
-    best = 0
+# ---------------------------------------------------------------- v2 block (tested)
+
+def read_pub_mldsa(path):
+    n = 2 * MLDSA87_PUBLIC_KEY_BYTES
+    with open(path, encoding="ascii") as f:
+        text = f.read().strip()
+    if not re.fullmatch(rf"[0-9a-f]{{{n}}}", text):
+        raise Refused(f"{path} must hold {n} lower-case hex characters")
+    return bytes.fromhex(text)
+
+
+def relay_set_v2(relays):
+    """SHA-256 of "zodl-ohttp-relay-set-v2" 0x00 u8(count), then u16be(length) URL per relay."""
+    if not 1 <= len(relays) <= MAX_RELAYS_V2:
+        raise Refused("bad relay count")
+    data = RELAY_SET_V2 + b"\x00" + bytes([len(relays)])
+    for u in relays:
+        # The bytes exactly as given (no normalisation): the signer and every client hash the
+        # same list.
+        try:
+            b = u.encode("ascii")
+        except (AttributeError, UnicodeEncodeError):
+            raise Refused("relay URL is not an ASCII string") from None
+        if not 1 <= len(b) <= 0xFFFF:
+            raise Refused("bad relay URL length")
+        data += len(b).to_bytes(2, "big") + b
+    return hashlib.sha256(data).digest()
+
+
+def _u64(x):
+    if isinstance(x, bool) or not isinstance(x, int) or not 0 <= x <= U64_MAX:
+        raise Refused("integer out of range")
+    return x.to_bytes(8, "big")
+
+
+def transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights):
+    """The signed bytes of a v2 block: magic through weights."""
+    if network not in NETWORKS:
+        raise Refused("unknown network")
+    if len(set_bytes) != 32:
+        raise Refused("bad set")
+    if not isinstance(weights, list) or not 1 <= len(weights) <= MAX_RELAYS_V2:
+        raise Refused(f"weights must be a list of 1..{MAX_RELAYS_V2} integers")
+    for x in weights:
+        if isinstance(x, bool) or not isinstance(x, int) or not 0 <= x <= 100:
+            raise Refused("each weight must be an integer 0..100")
+    if sum(weights) == 0:
+        raise Refused("the weights must not all be 0")
+    head = _u64(key_generation) + _u64(seq) + _u64(not_before) + _u64(not_after)
+    if not not_before < not_after <= not_before + VALIDITY:
+        raise Refused("bad validity window")
+    net = network.encode("ascii")
+    return (MAGIC_V2 + b"\x02" + bytes([len(net)]) + net + head + set_bytes
+            + bytes([len(weights)]) + bytes(weights))
+
+
+def ed25519_message_v2(transcript):
+    return DOMAIN_V2 + b"\x00" + transcript
+
+
+def key_id_v2(raw_pub):
+    return hashlib.sha256(raw_pub).digest()
+
+
+def block_v2(transcript, ed_pub, ed_sig, ml_pub, ml_sig):
+    if len(ed_sig) != 64 or len(ml_sig) != MLDSA87_SIGNATURE_BYTES:
+        raise Refused("bad signature length")
+    return (transcript + bytes([ALG_ED25519]) + key_id_v2(ed_pub) + ed_sig
+            + bytes([ALG_MLDSA87]) + key_id_v2(ml_pub) + ml_sig)
+
+
+def parse_block_v2(block):
+    """Split a v2 block into its fields; Refused on any format error (trailing bytes too)."""
+    def take(n):
+        nonlocal pos
+        if pos + n > len(block):
+            raise Refused("v2 block is truncated")
+        out = block[pos:pos + n]
+        pos += n
+        return out
+
+    pos = 0
+    if take(8) != MAGIC_V2 or take(1) != b"\x02":
+        raise Refused("not a v2 block")
+    net_len = take(1)[0]
+    if not 1 <= net_len <= 16:
+        raise Refused("bad network length")
+    network = take(net_len).decode("ascii", "replace")
+    key_generation, seq, not_before, not_after = (int.from_bytes(take(8), "big") for _ in range(4))
+    set_bytes = take(32)
+    n = take(1)[0]
+    weights = list(take(n))
+    transcript = block[:pos]
+    # Re-encode: every range rule of transcript_v2 applies, and the bytes must round-trip.
+    if transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights) != transcript:
+        raise Refused("v2 transcript does not round-trip")
+    if take(1)[0] != ALG_ED25519:
+        raise Refused("unknown first signature algorithm")
+    ed_kid, ed_sig = take(32), take(64)
+    if take(1)[0] != ALG_MLDSA87:
+        raise Refused("unknown second signature algorithm")
+    ml_kid, ml_sig = take(32), take(MLDSA87_SIGNATURE_BYTES)
+    if pos != len(block):
+        raise Refused("v2 block has trailing bytes")
+    return {
+        "network": network, "key_generation": key_generation, "seq": seq, "not_before": not_before,
+        "not_after": not_after, "set": set_bytes, "weights": weights, "transcript": transcript,
+        "ed25519_key_id": ed_kid, "ed25519_sig": ed_sig, "mldsa87_key_id": ml_kid, "mldsa87_sig": ml_sig,
+    }
+
+
+def verify_block_v2(block, network, ed_pub, ml_pub, now):
+    """Parse a v2 block and check the network, the validity window at `now` (unix seconds, with
+    V2_SKEW of clock skew), both key ids and both signatures; returns the fields."""
+    f = parse_block_v2(block)
+    if f["network"] != network:
+        raise Refused("v2 block is for another network")
+    if not f["not_before"] - V2_SKEW <= now <= f["not_after"] + V2_SKEW:
+        raise Refused("v2 block is outside its validity window")
+    if f["ed25519_key_id"] != key_id_v2(ed_pub) or f["mldsa87_key_id"] != key_id_v2(ml_pub):
+        raise Refused("v2 block names another key")
+    if not verify(ed_pub, ed25519_message_v2(f["transcript"]), f["ed25519_sig"]):
+        raise Refused("v2 Ed25519 signature does not verify")
+    if not mldsa().verify(ml_pub, f["transcript"], f["mldsa87_sig"], DOMAIN_V2):
+        raise Refused("v2 ML-DSA-87 signature does not verify")
+    return f
+
+
+def _hex32(x):
+    return isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) is not None
+
+
+def load_v2_doc(path):
+    """keys/v2.json as a whole: a JSON object naming exactly the known networks. The entries
+    are checked one by one by parse_v2_entry."""
+    if not os.path.exists(path):
+        raise Refused(f"{V2_CONFIG} is missing")
+    with open(path, encoding="utf-8") as f:
+        doc = loads_strict(f.read(), V2_CONFIG)
+    if not isinstance(doc, dict) or set(doc) != set(NETWORKS):
+        raise Refused(f"{V2_CONFIG} must name exactly the networks {', '.join(NETWORKS)}")
+    return doc
+
+
+def parse_v2_entry(network, c):
+    """One network's entry: {"enabled": false} (exactly that) or {"enabled": true,
+    "key_generation": g, "ed25519_key_id": hex, "mldsa87_key_id": hex}, the key ids being the
+    SHA-256 of the raw bytes of keys/<network>.pub and keys/<network>.mldsa87.pub. Returns None
+    (v2 off) or (generation, ed25519 key id, ML-DSA-87 key id) as raw bytes."""
+    if isinstance(c, dict) and set(c) == {"enabled"} and c["enabled"] is False:
+        return None
+    if (not isinstance(c, dict) or set(c) != {"enabled", "key_generation", "ed25519_key_id", "mldsa87_key_id"}
+            or c["enabled"] is not True):
+        raise Refused(f"{V2_CONFIG}: {network} must be {{\"enabled\": false}} or a full key entry")
+    g = c["key_generation"]
+    if isinstance(g, bool) or not isinstance(g, int) or not 1 <= g <= U64_MAX:
+        raise Refused(f"{V2_CONFIG}: {network} key_generation must be an integer from 1")
+    if not _hex32(c["ed25519_key_id"]) or not _hex32(c["mldsa87_key_id"]):
+        raise Refused(f"{V2_CONFIG}: {network} key ids must be 64 lower-case hex characters")
+    return (g, bytes.fromhex(c["ed25519_key_id"]), bytes.fromhex(c["mldsa87_key_id"]))
+
+
+def load_v2_config(path):
+    """The whole file, every entry checked: network -> parse_v2_entry result."""
+    doc = load_v2_doc(path)
+    return {network: parse_v2_entry(network, doc[network]) for network in NETWORKS}
+
+
+def read_log(log_path):
+    """The log lines as (line number, entry). Every line needs a network and an integer seq;
+    v1 lines carry no "v", v2 lines carry "v": 2 (their own fields are checked by
+    check_v2_log, in the v2 phase only). Anything else stops signing: repair the log first."""
+    entries = []
     if not os.path.exists(log_path):
-        return best
+        return entries
     with open(log_path, encoding="utf-8") as f:
         for i, line in enumerate(f, 1):
             line = line.strip()
@@ -206,12 +428,46 @@ def last_seq(log_path, network, now):
             seq = entry.get("seq")
             if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
                 raise Refused(f"log line {i} has no integer seq")
-            if entry["network"] != network:
-                continue
-            if seq > now + CLOCK_SKEW:
-                raise Refused(f"log line {i} has a seq in the future")
-            best = max(best, seq)
+            if "v" in entry and (isinstance(entry["v"], bool) or entry["v"] != 2):
+                raise Refused(f"log line {i} has an unknown version")
+            entries.append((i, entry))
+    return entries
+
+
+def last_seq(log_path, network, now, version=None):
+    """Highest logged seq of the network, over the v1 and v2 lines (version None; a v2 block
+    reuses the seq of the v1 block of its run, so it never raises the v1 sequence), or over
+    one version only. A malformed line, or a seq more than 60 s ahead of now, stops signing."""
+    best = 0
+    for i, entry in read_log(log_path):
+        if entry["network"] != network:
+            continue
+        if version is not None and entry.get("v", 1) != version:
+            continue
+        if entry["seq"] > now + CLOCK_SKEW:
+            raise Refused(f"log line {i} has a seq in the future")
+        best = max(best, entry["seq"])
     return best
+
+
+def check_v2_log(log_path, network, generation, ed_kid, ml_kid):
+    """The logged v2 lines of the network against the key pair about to sign: a generation is
+    bound to the first key pair logged under it, a key pair to its generation, and the
+    generation never goes back. So replacing a key requires raising key_generation."""
+    for i, entry in read_log(log_path):
+        if entry["network"] != network or entry.get("v") != 2:
+            continue
+        g = entry.get("key_generation")
+        ids = (entry.get("key_id_ed25519"), entry.get("key_id_mldsa87"))
+        if isinstance(g, bool) or not isinstance(g, int) or g < 1 or not all(_hex32(x) for x in ids):
+            raise Refused(f"log line {i} is a malformed v2 line")
+        same_keys = ids == (ed_kid.hex(), ml_kid.hex())
+        if g > generation:
+            raise Refused(f"key_generation {generation} is below the logged {g}")
+        if g == generation and not same_keys:
+            raise Refused(f"another key pair was logged under key_generation {g}: raise key_generation")
+        if g < generation and (ids[0] == ed_kid.hex() and ids[1] == ml_kid.hex()):
+            raise Refused(f"this key pair was logged under key_generation {g}")
 
 
 def check_head(commit, run_attempt, remote_head):
@@ -279,6 +535,9 @@ class Cloud:
         self.bucket = cfg["CONFIG_BUCKET"]
         self.key = cfg[f"{prefix}_KMS_KEY_ID"]
         self.relays_secret = cfg[f"{prefix}_RELAYS_SECRET"]
+        # Needed only by networks that sign the v2 block (sign_mldsa87 refuses without it).
+        self.key_mldsa87 = os.environ.get(f"{prefix}_KMS_KEY_ID_MLDSA87", "")
+        mask(self.key_mldsa87)
         role = cfg[f"{prefix}_ROLE_ARN"]
         parts = role.split(":")
         if len(parts) > 4:
@@ -354,14 +613,43 @@ class Cloud:
         except (binascii.Error, ValueError):
             raise Refused("signature is not base64") from None
 
-    def publish(self, network, body, trigger, bid, seq):
+    def sign_mldsa87(self, mu):
+        """Pure ML-DSA-87 signature from the externally computed mu (64 bytes)."""
+        if not self.key_mldsa87:
+            raise Refused("missing setting for the ML-DSA-87 key")
+        if len(mu) != 64:
+            raise Refused("mu must be 64 bytes")
         with tempfile.NamedTemporaryFile("wb", delete=False) as f:
-            f.write(body.encode("ascii"))
+            f.write(mu)
             path = f.name
         try:
-            run("publish", ["aws", "s3api", "put-object", "--bucket", self.bucket,
-                            "--key", f"{network}/relay-weights.json", "--body", path,
-                            "--content-type", "application/json",
+            out = run("sign ML-DSA-87", ["aws", "kms", "sign", "--key-id", self.key_mldsa87,
+                                         "--message", f"fileb://{path}", "--message-type", "EXTERNAL_MU",
+                                         "--signing-algorithm", "ML_DSA_SHAKE_256",
+                                         "--query", "Signature", "--output", "text"], env=self.env)
+        finally:
+            os.unlink(path)
+        try:
+            return base64.b64decode(out.strip(), validate=True)
+        except (binascii.Error, ValueError):
+            raise Refused("signature is not base64") from None
+
+    def publish(self, network, body, trigger, bid, seq):
+        self._put("publish", f"{network}/relay-weights.json", body.encode("ascii"), "application/json",
+                  trigger, bid, seq)
+
+    def publish_v2(self, network, block, trigger, bid, seq):
+        self._put("publish v2", f"{network}/relay-weights-v2.bin", block, "application/octet-stream",
+                  trigger, bid, seq)
+
+    def _put(self, step, key, data, content_type, trigger, bid, seq):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            run(step, ["aws", "s3api", "put-object", "--bucket", self.bucket,
+                            "--key", key, "--body", path,
+                            "--content-type", content_type,
                             "--metadata", f"trigger={trigger},block-id={bid},seq={seq}"], env=self.env)
         finally:
             os.unlink(path)
@@ -387,22 +675,25 @@ def append_log(log_dir, entry):
     who = ["-c", "user.name=github-actions[bot]",
            "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"]
     git(*who, "-C", log_dir, "add", LOG_FILE)
+    version = " v2" if entry.get("v") == 2 else ""
     git(*who, "-C", log_dir, "commit", "--quiet", "-m",
-        f"{entry['network']} seq {entry['seq']} block {entry['block_id']} ({entry['trigger']})")
+        f"{entry['network']}{version} seq {entry['seq']} block {entry['block_id']} ({entry['trigger']})")
     git("-C", log_dir, "push", "--quiet", "origin", f"HEAD:refs/heads/{LOG_BRANCH}")
 
 
-def sign_network(network, repo_root, trigger, commit, state):
+def sign_network(network, repo_root, trigger, commit, state, cloud_factory):
+    """The v1 block of one network. Returns what the v2 phase needs, or None if the network
+    is skipped (no weights file or no key)."""
     weights_path = os.path.join(repo_root, "relay-weights", f"{network}.json")
     pub_path = os.path.join(repo_root, "keys", f"{network}.pub")
     if not os.path.exists(weights_path):
-        return
+        return None
     with open(weights_path, encoding="utf-8") as f:
         doc = loads_strict(f.read(), "weights file")
     weights = validate_weights(doc)
     if not os.path.exists(pub_path):
         print(f"{network}: no public key (keys/{network}.pub), skipped")
-        return
+        return None
     raw_pub = read_pub(pub_path)
     kid = key_id(raw_pub)
     if "head_checked" not in state:
@@ -411,7 +702,7 @@ def sign_network(network, repo_root, trigger, commit, state):
         check_head(commit, os.environ.get("GITHUB_RUN_ATTEMPT", ""), remote_head)
         state["head_checked"] = True
 
-    cloud = Cloud(network)
+    cloud = cloud_factory(network)
     relays = cloud.relays()
     if len(relays) != len(weights):
         raise Refused(f"{len(weights)} weights for {len(relays)} relays")
@@ -438,6 +729,101 @@ def sign_network(network, repo_root, trigger, commit, state):
     })
     cloud.publish(network, body, trigger, bid, seq)
     print(f"{network}: signed seq={seq} weights={weights} block_id={bid} trigger={trigger}")
+    return {"cloud": cloud, "ed_pub": raw_pub, "log_dir": log_dir, "relays": relays, "weights": weights,
+            "seq": seq, "not_before": not_before, "not_after": not_after}
+
+
+def sign_network_v2_from_config(network, repo_root, conf, v1, trigger, commit):
+    """Checks for the v2 block of an enabled network, then sign_network_v2. `conf` is the
+    network's entry of keys/v2.json, `v1` what sign_network returned for it."""
+    generation, ed_kid, ml_kid = conf
+    if v1 is None:
+        raise Refused("v2 is enabled but the network signed no v1 block")
+    ml_path = os.path.join(repo_root, "keys", f"{network}.mldsa87.pub")
+    if not os.path.exists(ml_path):
+        raise Refused(f"v2 is enabled but keys/{network}.mldsa87.pub is missing")
+    ml_pub = read_pub_mldsa(ml_path)
+    if key_id_v2(v1["ed_pub"]) != ed_kid:
+        raise Refused(f"keys/{network}.pub is not the Ed25519 key named in {V2_CONFIG}")
+    if key_id_v2(ml_pub) != ml_kid:
+        raise Refused(f"keys/{network}.mldsa87.pub is not the ML-DSA-87 key named in {V2_CONFIG}")
+    log_path = os.path.join(v1["log_dir"], LOG_FILE)
+    check_v2_log(log_path, network, generation, ed_kid, ml_kid)
+    if v1["seq"] <= last_seq(log_path, network, v1["seq"], version=2):
+        raise Refused(f"v2 seq {v1['seq']} is not above the last logged v2 seq")
+    sign_network_v2(network, v1["cloud"], v1["ed_pub"], ml_pub, v1["log_dir"], trigger, commit, v1["relays"],
+                    v1["weights"], v1["seq"], v1["not_before"], v1["not_after"], generation)
+
+
+def sign_network_v2(network, cloud, ed_pub, ml_pub, log_dir, trigger, commit, relays, weights, seq,
+                    not_before, not_after, generation):
+    """The v2 block: same weights, seq and validity as the v1 block just published."""
+    ml = mldsa()
+    if len(weights) != len(relays):
+        raise Refused(f"{len(weights)} weights for {len(relays)} relays")
+    set_bytes = relay_set_v2(relays)
+    t = transcript_v2(network, generation, seq, not_before, not_after, set_bytes, weights)
+    ed_sig = cloud.sign(ed25519_message_v2(t))
+    if not verify(ed_pub, ed25519_message_v2(t), ed_sig):
+        raise Refused(f"v2 Ed25519 signature does not verify against keys/{network}.pub")
+    ml_sig = cloud.sign_mldsa87(ml.external_mu(ml_pub, t, DOMAIN_V2))
+    if not ml.verify(ml_pub, t, ml_sig, DOMAIN_V2):
+        raise Refused(f"v2 ML-DSA-87 signature does not verify against keys/{network}.mldsa87.pub")
+    block = block_v2(t, ed_pub, ed_sig, ml_pub, ml_sig)
+    verify_block_v2(block, network, ed_pub, ml_pub, seq)
+    bid = block_id(t)
+    append_log(log_dir, {
+        "v": 2, "network": network, "seq": seq, "not_before": not_before, "not_after": not_after,
+        "key_generation": generation, "n": len(weights), "set": set_bytes.hex(), "weights": weights,
+        "block_id": bid, "key_id_ed25519": key_id_v2(ed_pub).hex(), "key_id_mldsa87": key_id_v2(ml_pub).hex(),
+        "trigger": trigger, "commit": commit,
+    })
+    cloud.publish_v2(network, block, trigger, bid, seq)
+    print(f"{network}: signed v2 seq={seq} weights={weights} block_id={bid} trigger={trigger}")
+
+
+def _report(label, e):
+    if isinstance(e, Refused):
+        print(f"{label}: refused: {e}")
+    else:  # never print details (they may name resources)
+        print(f"{label}: failed ({type(e).__name__})")
+
+
+def sign_all(repo_root, trigger, commit, cloud_factory=None):
+    """v1 for every network first, then v2 for every enabled network, each failure isolated
+    to its network and version. Returns True if everything that should be signed was."""
+    cloud_factory = cloud_factory or Cloud
+    state, done, failed = {}, {}, False
+    for network in NETWORKS:
+        try:
+            done[network] = sign_network(network, repo_root, trigger, commit, state, cloud_factory)
+        except Exception as e:  # noqa: BLE001
+            _report(network, e)
+            failed = True
+    config_path = os.path.join(repo_root, V2_CONFIG)
+    if not os.path.exists(config_path) and not any(done.values()):
+        return not failed  # nothing was signed and v2 was never configured
+    # v2 phase: nothing below can change a v1 block, which are all published by now.
+    try:
+        doc = load_v2_doc(config_path)
+    except Exception as e:  # noqa: BLE001
+        _report("v2", e)
+        return False
+    for network in NETWORKS:
+        try:
+            conf = parse_v2_entry(network, doc[network])
+            if conf is None:
+                if os.path.exists(os.path.join(repo_root, "keys", f"{network}.mldsa87.pub")):
+                    print(f"{network}: v2 off in {V2_CONFIG} (key file present, not used)")
+                continue
+            if network not in done:
+                print(f"{network}: v2 not signed (the v1 block failed)")
+                continue
+            sign_network_v2_from_config(network, repo_root, conf, done[network], trigger, commit)
+        except Exception as e:  # noqa: BLE001
+            _report(f"{network} v2", e)
+            failed = True
+    return not failed
 
 
 def main():
@@ -451,18 +837,7 @@ def main():
         print("no commit id")
         return 1
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    state = {}
-    failed = False
-    for network in NETWORKS:
-        try:
-            sign_network(network, repo_root, trigger, commit, state)
-        except Refused as e:
-            print(f"{network}: refused: {e}")
-            failed = True
-        except Exception as e:  # noqa: BLE001 - never print details (they may name resources)
-            print(f"{network}: failed ({type(e).__name__})")
-            failed = True
-    return 1 if failed else 0
+    return 0 if sign_all(repo_root, trigger, commit) else 1
 
 
 if __name__ == "__main__":
