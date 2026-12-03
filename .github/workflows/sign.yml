@@ -15,9 +15,7 @@ on:
   schedule:
     - cron: "23 7 * * 1"
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: sign
@@ -28,6 +26,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # contents: write for the push to branch signing-log, id-token: write for the signing role.
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,8 +41,10 @@ jobs:
           CONFIG_BUCKET: ${{ secrets.CONFIG_BUCKET }}
           TESTNET_ROLE_ARN: ${{ secrets.TESTNET_ROLE_ARN }}
           TESTNET_KMS_KEY_ID: ${{ secrets.TESTNET_KMS_KEY_ID }}
+          TESTNET_KMS_KEY_ID_MLDSA87: ${{ secrets.TESTNET_KMS_KEY_ID_MLDSA87 }}
           TESTNET_RELAYS_SECRET: ${{ secrets.TESTNET_RELAYS_SECRET }}
           MAINNET_ROLE_ARN: ${{ secrets.MAINNET_ROLE_ARN }}
           MAINNET_KMS_KEY_ID: ${{ secrets.MAINNET_KMS_KEY_ID }}
+          MAINNET_KMS_KEY_ID_MLDSA87: ${{ secrets.MAINNET_KMS_KEY_ID_MLDSA87 }}
           MAINNET_RELAYS_SECRET: ${{ secrets.MAINNET_RELAYS_SECRET }}
         run: python3 -I scripts/sign.py
