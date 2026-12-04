@@ -13,8 +13,8 @@ network with a file relay-weights/<network>.json and a public key keys/<network>
   6. only then publish the block.
 
 Then, once the v1 block of every network is done, each network that keys/v2.json enables gets
-the v2 block (README.md, "Format v2"): the same weights, seq and validity in a binary
-transcript, signed twice, with the Ed25519 key and with the network's ML-DSA-87 key; both
+the v2 block (README.md, "Format v2"): the same weights, seq and validity, and the exclusions
+of the weights file (README.md, "Excluding a relay"), in a binary transcript, signed twice, with the Ed25519 key and with the network's ML-DSA-87 key; both
 signatures and the assembled block are verified locally, logged, and only then published. The
 v1 path never loads or depends on anything of v2 (scripts/mldsa.py is imported only in the v2
 phase): a v2 failure of one network affects neither the v1 blocks nor the v2 block of the
@@ -90,6 +90,8 @@ ALG_MLDSA87 = 0x03
 MLDSA87_PUBLIC_KEY_BYTES = 2592
 MLDSA87_SIGNATURE_BYTES = 4627
 U64_MAX = (1 << 64) - 1
+# The exclude byte of an excluded relay (0x00: not excluded); any other value is refused.
+EXCLUDED = 0x01
 # Clock skew allowed when a v2 block's validity window is checked.
 V2_SKEW = 300
 
@@ -127,9 +129,12 @@ def loads_strict(text, what):
 # ---------------------------------------------------------------- pure functions (tested)
 
 def validate_weights(doc):
-    """doc = parsed relay-weights/<network>.json. Returns the list of weights."""
-    if not isinstance(doc, dict) or set(doc) != {"weights"}:
-        raise Refused('the weights file must be exactly {"weights": [...]}')
+    """doc = parsed relay-weights/<network>.json. Returns the list of weights. The optional
+    "exclude" list is checked by validate_exclude."""
+    if not isinstance(doc, dict) or set(doc) not in ({"weights"}, {"weights", "exclude"},
+                                                     {"weights", "exclude", "exclude_ack"}):
+        raise Refused('the weights file must be exactly {"weights": [...]}, or that with "exclude" '
+                      'and "exclude_ack": true')
     w = doc["weights"]
     if not isinstance(w, list) or not 1 <= len(w) <= MAX_RELAYS:
         raise Refused(f"weights must be a list of 1..{MAX_RELAYS} integers")
@@ -139,6 +144,31 @@ def validate_weights(doc):
     if sum(w) != 100:
         raise Refused("weights must sum to exactly 100")
     return w
+
+
+def validate_exclude(doc, weights):
+    """The "exclude" list of a weights file (README.md, "Excluding a relay"): one boolean per
+    relay position, true = excluded, every excluded relay at weight 0 (so never all of them),
+    and "exclude_ack": true beside it, so that no typo excludes a relay. Absent = none
+    excluded. Returns the list of booleans."""
+    if "exclude" not in doc:
+        return [False] * len(weights)
+    if doc.get("exclude_ack") is not True:
+        raise Refused('an exclusion needs "exclude_ack": true in the weights file')
+    e = doc["exclude"]
+    if not isinstance(e, list) or len(e) != len(weights):
+        raise Refused("exclude must be a list of one boolean per weight")
+    for x in e:
+        if not isinstance(x, bool):
+            raise Refused("each exclude entry must be true or false")
+    for excluded, w in zip(e, weights):
+        if excluded and w != 0:
+            raise Refused("an excluded relay must have weight 0")
+    if not any(e):
+        raise Refused('"exclude" excludes no relay: remove it and "exclude_ack"')
+    if all(e):
+        raise Refused("every relay excluded")
+    return list(e)
 
 
 def canonical_dns_url(url):
@@ -277,8 +307,8 @@ def _u64(x):
     return x.to_bytes(8, "big")
 
 
-def transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights):
-    """The signed bytes of a v2 block: magic through weights."""
+def transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights, exclude):
+    """The signed bytes of a v2 block: magic through exclude."""
     if network not in NETWORKS:
         raise Refused("unknown network")
     if len(set_bytes) != 32:
@@ -290,12 +320,19 @@ def transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes
             raise Refused("each weight must be an integer 0..100")
     if sum(weights) == 0:
         raise Refused("the weights must not all be 0")
+    if not isinstance(exclude, list) or len(exclude) != len(weights):
+        raise Refused("exclude must be a list of one boolean per weight")
+    for x, w in zip(exclude, weights):
+        if not isinstance(x, bool):
+            raise Refused("each exclude entry must be true or false")
+        if x and w != 0:
+            raise Refused("an excluded relay must have weight 0")
     head = _u64(key_generation) + _u64(seq) + _u64(not_before) + _u64(not_after)
     if not not_before < not_after <= not_before + VALIDITY:
         raise Refused("bad validity window")
     net = network.encode("ascii")
     return (MAGIC_V2 + b"\x02" + bytes([len(net)]) + net + head + set_bytes
-            + bytes([len(weights)]) + bytes(weights))
+            + bytes([len(weights)]) + bytes(weights) + bytes(EXCLUDED if x else 0 for x in exclude))
 
 
 def ed25519_message_v2(transcript):
@@ -334,9 +371,14 @@ def parse_block_v2(block):
     set_bytes = take(32)
     n = take(1)[0]
     weights = list(take(n))
+    marks = take(n)
+    if any(m not in (0, EXCLUDED) for m in marks):
+        raise Refused("v2 block has an unknown exclude value")
+    exclude = [m == EXCLUDED for m in marks]
     transcript = block[:pos]
     # Re-encode: every range rule of transcript_v2 applies, and the bytes must round-trip.
-    if transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights) != transcript:
+    if transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes, weights,
+                     exclude) != transcript:
         raise Refused("v2 transcript does not round-trip")
     if take(1)[0] != ALG_ED25519:
         raise Refused("unknown first signature algorithm")
@@ -348,7 +390,8 @@ def parse_block_v2(block):
         raise Refused("v2 block has trailing bytes")
     return {
         "network": network, "key_generation": key_generation, "seq": seq, "not_before": not_before,
-        "not_after": not_after, "set": set_bytes, "weights": weights, "transcript": transcript,
+        "not_after": not_after, "set": set_bytes, "weights": weights, "exclude": exclude,
+        "transcript": transcript,
         "ed25519_key_id": ed_kid, "ed25519_sig": ed_sig, "mldsa87_key_id": ml_kid, "mldsa87_sig": ml_sig,
     }
 
@@ -691,6 +734,7 @@ def sign_network(network, repo_root, trigger, commit, state, cloud_factory):
     with open(weights_path, encoding="utf-8") as f:
         doc = loads_strict(f.read(), "weights file")
     weights = validate_weights(doc)
+    exclude = validate_exclude(doc, weights)
     if not os.path.exists(pub_path):
         print(f"{network}: no public key (keys/{network}.pub), skipped")
         return None
@@ -730,7 +774,7 @@ def sign_network(network, repo_root, trigger, commit, state, cloud_factory):
     cloud.publish(network, body, trigger, bid, seq)
     print(f"{network}: signed seq={seq} weights={weights} block_id={bid} trigger={trigger}")
     return {"cloud": cloud, "ed_pub": raw_pub, "log_dir": log_dir, "relays": relays, "weights": weights,
-            "seq": seq, "not_before": not_before, "not_after": not_after}
+            "exclude": exclude, "seq": seq, "not_before": not_before, "not_after": not_after}
 
 
 def sign_network_v2_from_config(network, repo_root, conf, v1, trigger, commit):
@@ -752,17 +796,20 @@ def sign_network_v2_from_config(network, repo_root, conf, v1, trigger, commit):
     if v1["seq"] <= last_seq(log_path, network, v1["seq"], version=2):
         raise Refused(f"v2 seq {v1['seq']} is not above the last logged v2 seq")
     sign_network_v2(network, v1["cloud"], v1["ed_pub"], ml_pub, v1["log_dir"], trigger, commit, v1["relays"],
-                    v1["weights"], v1["seq"], v1["not_before"], v1["not_after"], generation)
+                    v1["weights"], v1["seq"], v1["not_before"], v1["not_after"], generation, v1["exclude"])
 
 
 def sign_network_v2(network, cloud, ed_pub, ml_pub, log_dir, trigger, commit, relays, weights, seq,
-                    not_before, not_after, generation):
-    """The v2 block: same weights, seq and validity as the v1 block just published."""
+                    not_before, not_after, generation, exclude=None):
+    """The v2 block: same weights, seq and validity as the v1 block just published, and the
+    exclusions of the weights file (none if not given)."""
+    if exclude is None:
+        exclude = [False] * len(weights)
     ml = mldsa()
     if len(weights) != len(relays):
         raise Refused(f"{len(weights)} weights for {len(relays)} relays")
     set_bytes = relay_set_v2(relays)
-    t = transcript_v2(network, generation, seq, not_before, not_after, set_bytes, weights)
+    t = transcript_v2(network, generation, seq, not_before, not_after, set_bytes, weights, exclude)
     ed_sig = cloud.sign(ed25519_message_v2(t))
     if not verify(ed_pub, ed25519_message_v2(t), ed_sig):
         raise Refused(f"v2 Ed25519 signature does not verify against keys/{network}.pub")
@@ -775,11 +822,11 @@ def sign_network_v2(network, cloud, ed_pub, ml_pub, log_dir, trigger, commit, re
     append_log(log_dir, {
         "v": 2, "network": network, "seq": seq, "not_before": not_before, "not_after": not_after,
         "key_generation": generation, "n": len(weights), "set": set_bytes.hex(), "weights": weights,
-        "block_id": bid, "key_id_ed25519": key_id_v2(ed_pub).hex(), "key_id_mldsa87": key_id_v2(ml_pub).hex(),
+        "exclude": exclude, "block_id": bid, "key_id_ed25519": key_id_v2(ed_pub).hex(), "key_id_mldsa87": key_id_v2(ml_pub).hex(),
         "trigger": trigger, "commit": commit,
     })
     cloud.publish_v2(network, block, trigger, bid, seq)
-    print(f"{network}: signed v2 seq={seq} weights={weights} block_id={bid} trigger={trigger}")
+    print(f"{network}: signed v2 seq={seq} weights={weights} exclude={exclude} block_id={bid} trigger={trigger}")
 
 
 def _report(label, e):
@@ -815,6 +862,11 @@ def sign_all(repo_root, trigger, commit, cloud_factory=None):
             if conf is None:
                 if os.path.exists(os.path.join(repo_root, "keys", f"{network}.mldsa87.pub")):
                     print(f"{network}: v2 off in {V2_CONFIG} (key file present, not used)")
+                # Only v2 clients honour an exclusion; v1 clients get the weight 0 alone. A file
+                # that excludes a relay of a network without v2 fails the run (after its v1
+                # block), so that the missing exclusion is visible.
+                if any((done.get(network) or {}).get("exclude", [])):
+                    raise Refused("exclude is set but v2 is off for this network: v1 clients only drain")
                 continue
             if network not in done:
                 print(f"{network}: v2 not signed (the v1 block failed)")
