@@ -335,6 +335,24 @@ def transcript_v2(network, key_generation, seq, not_before, not_after, set_bytes
             + bytes([len(weights)]) + bytes(weights) + bytes(EXCLUDED if x else 0 for x in exclude))
 
 
+def check_envelope_source_left(relays, exclude):
+    """Refuse exclusions that would leave clients no envelope source (README.md, "Excluding a
+    relay"): a client fetches the envelope, and so the next block, only through relays whose
+    envelope URL no excluded relay shares. Under the coarsest URL rule clients use, the envelope
+    URL is the relay's origin (scheme, host and port), so relays of one origin share it. Refused
+    when every origin of the list has an excluded relay: no source would be left for the block
+    that lifts the exclusion. Finer rules (the path kept) only leave more sources."""
+    if len(exclude) != len(relays):
+        raise Refused("exclude must be a list of one boolean per relay")
+    origins = {}
+    for url, excluded in zip(relays, exclude):
+        origin = urllib.parse.urlsplit(url).netloc
+        origins[origin] = origins.get(origin, False) or excluded
+    if all(origins.values()):
+        raise Refused("the exclusion leaves no relay with an envelope URL of its own "
+                      "(every relay host has an excluded relay)")
+
+
 def ed25519_message_v2(transcript):
     return DOMAIN_V2 + b"\x00" + transcript
 
@@ -808,6 +826,7 @@ def sign_network_v2(network, cloud, ed_pub, ml_pub, log_dir, trigger, commit, re
     ml = mldsa()
     if len(weights) != len(relays):
         raise Refused(f"{len(weights)} weights for {len(relays)} relays")
+    check_envelope_source_left(relays, exclude)
     set_bytes = relay_set_v2(relays)
     t = transcript_v2(network, generation, seq, not_before, not_after, set_bytes, weights, exclude)
     ed_sig = cloud.sign(ed25519_message_v2(t))

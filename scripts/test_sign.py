@@ -841,6 +841,34 @@ class SignNetworkV2(unittest.TestCase):
         with self.assertRaisesRegex(sign.Refused, "weight 0"):
             self.run_v2(cloud=cloud, weights=[50, 50], exclude=[True, False])
 
+    def test_an_exclusion_must_leave_an_envelope_source(self):
+        ok = sign.check_envelope_source_left
+        a1, a2 = "https://relay-a.example/one", "https://relay-a.example/two"
+        b, c = "https://relay-b.example/relay", "https://relay-c.example/relay"
+        # Distinct hosts: any exclusion of n-1 leaves a source.
+        ok([a1, b], [True, False])
+        ok([a1, b, c], [True, True, False])
+        # Two relays on one host beside another host: excluding one of them leaves the other host.
+        ok([a1, a2, b], [True, False, False])
+        # Every host with an excluded relay: refused (no source for the block that lifts it).
+        for relays, exclude in (([a1, a2], [True, False]), ([a1, a2, b], [True, False, True]),
+                                ([a1, a2, b, c], [False, True, True, True])):
+            with self.subTest(relays=relays, exclude=exclude), \
+                    self.assertRaisesRegex(sign.Refused, "envelope URL of its own"):
+                ok(relays, exclude)
+        # The same host on another port is another origin.
+        ok(["https://relay-a.example/relay", "https://relay-a.example:8443/relay"], [True, False])
+        # Nothing excluded: always fine.
+        ok([a1, a2], [False, False])
+
+    def test_no_source_left_signs_nothing(self):
+        cloud = self.FakeCloud(self.v, self.dir)
+        cloud.sign = lambda msg: self.fail("signed")
+        with self.assertRaisesRegex(sign.Refused, "envelope URL of its own"):
+            self.run_v2(cloud=cloud, relays=["https://relay-a.example/one", "https://relay-a.example/two"],
+                        weights=[100, 0], exclude=[False, True])
+        self.assertEqual((self.logged, cloud.published), ([], []))
+
     def test_bad_signature_publishes_nothing(self):
         for kwargs in (dict(weights=[70, 30]), dict(ml_pub=bytes(2592)), dict(weights=[100]),
                        dict(relays=self.v["relay_urls"] + ["https://relay-c.example/x"])):

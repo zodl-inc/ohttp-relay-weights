@@ -86,6 +86,11 @@ see the weight 0 only, a soft drain.
 - **Refused files.** A malformed `exclude` (wrong length, not booleans, an excluded relay above 0,
   no relay or every relay excluded) or a missing `exclude_ack` refuses the whole file: nothing is
   signed for that network, v1 included.
+- **An envelope source must be left.** Clients fetch the key configuration, and with it the block
+  that lifts an exclusion, only through relays whose envelope URL no excluded relay shares; relays
+  on one host may share one (the coarsest URL rule keeps only the host). The v2 block is refused
+  (the run fails after the v1 block) when every relay host of the list has an excluded relay. The
+  check uses the relay list the job reads, so it applies to the list as deployed.
 - **Concentration.** While a relay is excluded, every client's traffic goes through the relays
   left: they see more client addresses and timing, and with one relay left all of it, which is
   also the one point of failure. Exclude as few relays as possible, for as short a time as
