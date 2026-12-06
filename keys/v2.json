@@ -1,5 +1,10 @@
 {
-  "mainnet": {"enabled": false},
+  "mainnet": {
+    "enabled": true,
+    "key_generation": 1,
+    "ed25519_key_id": "c125a670696f11828f79924628ed9040d3b3c5a41e56469d9b587926ca7da3d2",
+    "mldsa87_key_id": "b0f0d13b8a41576982741c7f723f2c30e2ce4534b07ed6c0703061894c174d4d"
+  },
   "testnet": {
     "enabled": true,
     "key_generation": 1,

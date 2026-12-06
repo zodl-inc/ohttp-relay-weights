@@ -45,6 +45,7 @@ TRANSCRIPT_V2_HEX = (
     "00000000657b7cd4"                                          # not_after 1702591700
     + SET_V2_HEX +                                              # set
     "02" "3232"                                                 # n, weights 50 50
+    "0000"                                                      # exclude: none
 )
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -54,8 +55,31 @@ def load_json(name):
         return json.load(f)
 
 
+def v2_vector(index=0):
+    """relay-weights-v2-test-vector.json (the client library's published copy) with the fields
+    of one of its blocks (0: [50, 50], nothing excluded; 1: [100, 0], the second relay
+    excluded) at the top level, and that block's signatures under "ed25519" and "mldsa87"."""
+    v = load_json("relay-weights-v2-test-vector.json")
+    b = v["blocks"][index]
+    flat = dict(v)
+    flat.update(b)
+    flat["ed25519"] = dict(v["ed25519"], signed_message_hex=b["ed25519_signed_message_hex"],
+                           signature_hex=b["ed25519_signature_hex"])
+    flat["mldsa87"] = dict(v["mldsa87"], mu_hex=b["mu_hex"], signature_hex=b["mldsa87_signature_hex"])
+    return flat
+
+
+def v2_signatures():
+    """mu (hex) -> ML-DSA-87 signature of every block of the v2 vector: the stand-in for the
+    signing service, which signs only the mu it was given."""
+    return {b["mu_hex"]: bytes.fromhex(b["mldsa87_signature_hex"])
+            for b in load_json("relay-weights-v2-test-vector.json")["blocks"]}
+
+
 class Weights(unittest.TestCase):
     def test_valid(self):
+        self.assertEqual(sign.validate_weights({"weights": [100, 0], "exclude": [False, True], "exclude_ack": True}),
+                         [100, 0])
         self.assertEqual(sign.validate_weights({"weights": [50, 50]}), [50, 50])
         self.assertEqual(sign.validate_weights({"weights": [100]}), [100])
         self.assertEqual(sign.validate_weights({"weights": [100, 0, 0]}), [100, 0, 0])
@@ -67,9 +91,47 @@ class Weights(unittest.TestCase):
             {"weights": [50.0, 50]}, {"weights": ["50", 50]}, {"weights": [101, -1]},
             {"weights": []}, {"weights": [10] * 9 + [10]}, {"weights": [50, 50], "n": 2},
             {"w": [100]}, [50, 50], {"weights": 100}, {"weights": [None, 100]},
+            {"exclude": [False]}, {"weights": [100], "exclude": [False], "x": 1},
+            {"weights": [100, 0], "exclude_ack": True},
         ]:
             with self.subTest(doc=doc), self.assertRaises(sign.Refused):
                 sign.validate_weights(doc)
+
+    def test_exclude(self):
+        ok = sign.validate_exclude
+        ack = {"exclude_ack": True}
+        self.assertEqual(ok({"weights": [50, 50]}, [50, 50]), [False, False])
+        self.assertEqual(ok({"weights": [100, 0], "exclude": [False, True], **ack}, [100, 0]), [False, True])
+        self.assertEqual(ok({"weights": [100, 0, 0], "exclude": [False, False, True], **ack}, [100, 0, 0]),
+                         [False, False, True])
+        for exclude in ([False], [False, True, False], [0, 1], [None, False], ["true", False], True, None,
+                        [False, 1]):
+            with self.subTest(exclude=exclude), self.assertRaises(sign.Refused):
+                ok({"weights": [100, 0], "exclude": exclude, **ack}, [100, 0])
+        # An excluded relay must be at weight 0 (so at least one relay stays above 0).
+        with self.assertRaisesRegex(sign.Refused, "weight 0"):
+            ok({"weights": [50, 50], "exclude": [False, True], **ack}, [50, 50])
+        # Without the acknowledgement, or with an acknowledgement that is not exactly true:
+        # refused, so that a typo never excludes a relay.
+        for doc in ({"weights": [100, 0], "exclude": [False, True]},
+                    {"weights": [100, 0], "exclude": [False, True], "exclude_ack": 1},
+                    {"weights": [100, 0], "exclude": [False, True], "exclude_ack": "true"},
+                    {"weights": [100, 0], "exclude": [False, True], "exclude_ack": False}):
+            with self.subTest(doc=doc), self.assertRaisesRegex(sign.Refused, "exclude_ack"):
+                ok(doc, [100, 0])
+        # An exclude list that excludes nothing is refused (remove it), and so is every relay.
+        with self.assertRaisesRegex(sign.Refused, "excludes no relay"):
+            ok({"weights": [100, 0], "exclude": [False, False], **ack}, [100, 0])
+
+    def test_repository_files(self):
+        for net in sign.NETWORKS:
+            path = os.path.join(HERE, "..", "relay-weights", f"{net}.json")
+            if not os.path.exists(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                doc = sign.loads_strict(f.read(), "weights file")
+            with self.subTest(net=net):
+                sign.validate_exclude(doc, sign.validate_weights(doc))
 
 
 class Relays(unittest.TestCase):
@@ -344,9 +406,9 @@ class MlDsa87(unittest.TestCase):
     and malformed encodings: every malformed input must fail closed."""
 
     def vector(self):
-        v = load_json("relay-weights-v2-test-vector.json")
-        return (bytes.fromhex(v["mldsa87"]["public_key_hex"]), bytes.fromhex(v["transcript_hex"]),
-                bytes.fromhex(v["mldsa87"]["signature_hex"]), b"zodl-ohttp-relay-weights-v2")
+        v = load_json("mldsa87-signing-service-vector.json")
+        return (bytes.fromhex(v["public_key_hex"]), bytes.fromhex(v["message_hex"]),
+                bytes.fromhex(v["signature_hex"]), b"zodl-ohttp-relay-weights-v2")
 
     def test_independent_vectors(self):
         for v in load_json("mldsa87-test-vectors.json")["vectors"]:
@@ -379,9 +441,9 @@ class MlDsa87(unittest.TestCase):
         self.assertEqual(seen, {True: 6, False: 24})
 
     def test_signing_service_vector(self):
-        v = load_json("relay-weights-v2-test-vector.json")
-        pk, ml = bytes.fromhex(v["mldsa87"]["public_key_hex"]), v["mldsa87"]
-        t, sig = bytes.fromhex(v["transcript_hex"]), bytes.fromhex(ml["signature_hex"])
+        ml = load_json("mldsa87-signing-service-vector.json")
+        pk = bytes.fromhex(ml["public_key_hex"])
+        t, sig = bytes.fromhex(ml["message_hex"]), bytes.fromhex(ml["signature_hex"])
         ctx = ml["context"].encode()
         self.assertEqual(M.external_mu(pk, t, ctx).hex(), ml["mu_hex"])
         self.assertTrue(M.verify(pk, t, sig, ctx))
@@ -390,6 +452,18 @@ class MlDsa87(unittest.TestCase):
         # the transcript with the context string as a message prefix.
         self.assertFalse(M.verify(pk, t, sig, b""))
         self.assertFalse(M.verify(pk, ctx + b"\x00" + t, sig, b""))
+
+    def test_block_vector_signatures(self):
+        """The client library's v2 vector: its deterministic signatures (another implementation)
+        verify here, with the context only, and mu is the representative of each."""
+        v = load_json("relay-weights-v2-test-vector.json")
+        pk, ctx = bytes.fromhex(v["mldsa87"]["public_key_hex"]), v["mldsa87"]["context"].encode()
+        for b in v["blocks"]:
+            t, sig = bytes.fromhex(b["transcript_hex"]), bytes.fromhex(b["mldsa87_signature_hex"])
+            with self.subTest(weights=b["weights"]):
+                self.assertTrue(M.verify(pk, t, sig, ctx))
+                self.assertFalse(M.verify(pk, t, sig, b""))
+                self.assertEqual(M.external_mu(pk, t, ctx).hex(), b["mu_hex"])
 
     def test_context_required_and_exact(self):
         pk, t, sig, ctx = self.vector()
@@ -506,10 +580,13 @@ class MlDsa87(unittest.TestCase):
 
 class V2(unittest.TestCase):
     def transcript(self, weights=(50, 50), network="testnet", generation=1, seq=1700000000, window=None,
-                   set_bytes=None):
+                   set_bytes=None, exclude=None):
         nb, na = window or sign.validity(seq)
+        if exclude is None:
+            exclude = [False] * len(weights) if isinstance(weights, (list, tuple)) else []
         return sign.transcript_v2(network, generation, seq, nb, na,
-                                  set_bytes if set_bytes is not None else bytes.fromhex(SET_V2_HEX), list(weights))
+                                  set_bytes if set_bytes is not None else bytes.fromhex(SET_V2_HEX), list(weights),
+                                  exclude)
 
     def test_set(self):
         self.assertEqual(sign.relay_set_v2(RELAYS).hex(), SET_V2_HEX)
@@ -532,14 +609,15 @@ class V2(unittest.TestCase):
     def test_transcript_bytes(self):
         t = self.transcript()
         self.assertEqual(t.hex(), TRANSCRIPT_V2_HEX)
-        self.assertEqual(len(t), 75 + len("testnet") + 2)
+        self.assertEqual(len(t), 75 + len("testnet") + 2 * 2)
         self.assertEqual(sign.ed25519_message_v2(t), b"zodl-ohttp-relay-weights-v2\x00" + t)
 
     def test_weights_are_relative(self):
         # No sum rule and no per-relay bounds; only 0..100 each, 1..16 relays, total above 0.
         for w in ([100, 0], [0, 100], [1, 0], [100] * 16, [3, 7, 9]):
             with self.subTest(w=w):
-                self.assertEqual(list(self.transcript(w)[-len(w):]), w)
+                self.assertEqual(list(self.transcript(w)[-2 * len(w):-len(w)]), w)
+                self.assertEqual(self.transcript(w)[-len(w):], bytes(len(w)))
         for w in ([0, 0], [101, 0], [], [10] * 17, [-1, 50], [True, 1], [50.0, 50], ["50", 50]):
             with self.subTest(w=w), self.assertRaises(sign.Refused):
                 self.transcript(w)
@@ -554,16 +632,35 @@ class V2(unittest.TestCase):
                 self.transcript(**kwargs)
         self.transcript(window=(nb, nb + sign.VALIDITY))
 
+    def test_exclude_bytes(self):
+        # One byte per relay after the weights: 0x01 excluded, 0x00 not.
+        self.assertEqual(self.transcript([100, 0], exclude=[False, True])[-4:], bytes([100, 0, 0, 1]))
+        self.assertEqual(self.transcript([0, 0, 7], exclude=[True, True, False])[-6:], bytes([0, 0, 7, 1, 1, 0]))
+        # A soft drain (weight 0, not excluded) and an exclusion differ only in that byte.
+        self.assertNotEqual(self.transcript([100, 0], exclude=[False, False]),
+                            self.transcript([100, 0], exclude=[False, True]))
+        for weights, exclude in (([50, 50], [False, True]), ([0, 0], [True, True]), ([100, 0], [False]),
+                                 ([100, 0], [False, True, False]), ([100, 0], [0, 1]), ([100, 0], None),
+                                 ([100, 0], [False, "true"])):
+            with self.subTest(weights=weights, exclude=exclude), self.assertRaises(sign.Refused):
+                nb, na = sign.validity(1700000000)
+                sign.transcript_v2("testnet", 1, 1700000000, nb, na, bytes.fromhex(SET_V2_HEX), weights, exclude)
+
     def test_vector(self):
-        v = load_json("relay-weights-v2-test-vector.json")
+        for index in (0, 1):
+            with self.subTest(block=index):
+                self.check_vector(v2_vector(index))
+
+    def check_vector(self, v):
         set_bytes = sign.relay_set_v2(v["relay_urls"])
         self.assertEqual(hashlib.sha256(bytes.fromhex(v["relay_set_input_hex"])).hexdigest(), v["set"])
         self.assertEqual(set_bytes.hex(), v["set"])
         self.assertEqual(sign.validity(v["seq"]), (v["not_before"], v["not_after"]))
         t = sign.transcript_v2(v["network"], v["key_generation"], v["seq"], v["not_before"], v["not_after"],
-                               set_bytes, v["weights"])
+                               set_bytes, v["weights"], v["exclude"])
         self.assertEqual(t.hex(), v["transcript_hex"])
-        self.assertEqual(t.hex(), TRANSCRIPT_V2_HEX)
+        if v["exclude"] == [False, False]:
+            self.assertEqual(t.hex(), TRANSCRIPT_V2_HEX)
         self.assertEqual(sign.block_id(t), v["block_id"])
         ed, ml = v["ed25519"], v["mldsa87"]
         ed_pub, ml_pub = bytes.fromhex(ed["public_key_hex"]), bytes.fromhex(ml["public_key_hex"])
@@ -574,13 +671,13 @@ class V2(unittest.TestCase):
         self.assertEqual(block.hex(), v["block_hex"])
         self.assertEqual(len(block), len(t) + 97 + 33 + 4627)
         f = sign.parse_block_v2(block)
-        self.assertEqual((f["network"], f["key_generation"], f["seq"], f["weights"], f["transcript"]),
-                         (v["network"], 1, v["seq"], v["weights"], t))
+        self.assertEqual((f["network"], f["key_generation"], f["seq"], f["weights"], f["exclude"], f["transcript"]),
+                         (v["network"], 1, v["seq"], v["weights"], v["exclude"], t))
 
     def test_testnet_key_file(self):
-        v = load_json("relay-weights-v2-test-vector.json")
+        v = load_json("mldsa87-signing-service-vector.json")
         pub = sign.read_pub_mldsa(os.path.join(HERE, "..", "keys", "testnet.mldsa87.pub"))
-        self.assertEqual(pub.hex(), v["mldsa87"]["public_key_hex"])
+        self.assertEqual(pub.hex(), v["public_key_hex"])
 
     def test_read_pub_mldsa(self):
         with tempfile.TemporaryDirectory() as d:
@@ -596,7 +693,7 @@ class V2(unittest.TestCase):
                             sign.read_pub_mldsa(p)
 
     def test_parse_refuses(self):
-        v = load_json("relay-weights-v2-test-vector.json")
+        v = v2_vector()
         block = bytes.fromhex(v["block_hex"])
         t_len = len(bytes.fromhex(v["transcript_hex"]))
         cases = {
@@ -610,9 +707,13 @@ class V2(unittest.TestCase):
             "first alg": block[:t_len] + b"\x02" + block[t_len + 1:],
             "second alg 0x04 (reserved, refused)": block[:t_len + 97] + b"\x04" + block[t_len + 98:],
             "second alg 0x02": block[:t_len + 97] + b"\x02" + block[t_len + 98:],
-            "weight 101": block[:t_len - 1] + b"\x65" + block[t_len:],
-            "zero total": block[:t_len - 2] + b"\x00\x00" + block[t_len:],
-            "n above the weights": block[:t_len - 3] + b"\x03" + block[t_len - 2:],
+            "weight 101": block[:t_len - 3] + b"\x65" + block[t_len - 2:],
+            "zero total": block[:t_len - 4] + b"\x00\x00" + block[t_len - 2:],
+            "n above the weights": block[:t_len - 5] + b"\x03" + block[t_len - 4:],
+            "exclude value 2": block[:t_len - 1] + b"\x02" + block[t_len:],
+            "exclude value 0xff": block[:t_len - 2] + b"\xff" + block[t_len - 1:],
+            "excluded with weight 50": block[:t_len - 2] + b"\x01" + block[t_len - 1:],
+            "exclude bytes missing": block[:t_len - 2] + block[t_len:],
         }
         for name, b in cases.items():
             with self.subTest(name), self.assertRaises(sign.Refused):
@@ -620,7 +721,7 @@ class V2(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
     def test_verify_block(self):
-        v = load_json("relay-weights-v2-test-vector.json")
+        v = v2_vector()
         block = bytes.fromhex(v["block_hex"])
         ed_pub = bytes.fromhex(v["ed25519"]["public_key_hex"])
         ml_pub = bytes.fromhex(v["mldsa87"]["public_key_hex"])
@@ -651,7 +752,7 @@ class V2(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
     def test_ed25519_vector(self):
-        ed = load_json("relay-weights-v2-test-vector.json")["ed25519"]
+        ed = v2_vector()["ed25519"]
         pub, msg, sig = (bytes.fromhex(ed[k]) for k in ("public_key_hex", "signed_message_hex", "signature_hex"))
         self.assertTrue(sign.verify(pub, msg, sig))
         # The v1 domain string never verifies a v2 signature.
@@ -662,7 +763,7 @@ class V2(unittest.TestCase):
 @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
 class SignNetworkV2(unittest.TestCase):
     """sign_network_v2 end to end with a stand-in for the signing service: the Ed25519 test
-    seed of the vector, and the vector's ML-DSA-87 signature for the vector's mu."""
+    seed of the vector, and the vector's ML-DSA-87 signatures for the mu of its blocks."""
 
     class FakeCloud:
         def __init__(self, v, keydir):
@@ -676,15 +777,13 @@ class SignNetworkV2(unittest.TestCase):
                                   check=True, capture_output=True).stdout
 
         def sign_mldsa87(self, mu):
-            if mu.hex() != self.v["mldsa87"]["mu_hex"]:
-                return bytes(4627)
-            return bytes.fromhex(self.v["mldsa87"]["signature_hex"])
+            return v2_signatures().get(mu.hex(), bytes(4627))
 
         def publish_v2(self, network, block, trigger, bid, seq):
             self.published.append((network, block, trigger, bid, seq))
 
     def setUp(self):
-        self.v = load_json("relay-weights-v2-test-vector.json")
+        self.v = v2_vector()
         self.dir = tempfile.mkdtemp()
         der = os.path.join(self.dir, "k.der")
         with open(der, "wb") as f:
@@ -699,13 +798,13 @@ class SignNetworkV2(unittest.TestCase):
         sign.append_log = self.orig_append
         shutil.rmtree(self.dir)
 
-    def run_v2(self, ml_pub=None, weights=None, relays=None, cloud=None):
+    def run_v2(self, ml_pub=None, weights=None, relays=None, cloud=None, exclude=None):
         v = self.v
         cloud = cloud or self.FakeCloud(v, self.dir)
         sign.sign_network_v2(v["network"], cloud, bytes.fromhex(v["ed25519"]["public_key_hex"]),
                              ml_pub or bytes.fromhex(v["mldsa87"]["public_key_hex"]), "unused", "merge", "c" * 40,
                              relays or v["relay_urls"], weights or v["weights"], v["seq"], v["not_before"],
-                             v["not_after"], v["key_generation"])
+                             v["not_after"], v["key_generation"], exclude)
         return cloud
 
     def test_block_logged_then_published(self):
@@ -717,9 +816,58 @@ class SignNetworkV2(unittest.TestCase):
         self.assertEqual(len(self.logged), 1)
         entry = self.logged[0]
         self.assertEqual(entry["v"], 2)
-        self.assertEqual((entry["block_id"], entry["set"], entry["key_generation"], entry["weights"]),
-                         (self.v["block_id"], self.v["set"], 1, [50, 50]))
+        self.assertEqual((entry["block_id"], entry["set"], entry["key_generation"], entry["weights"],
+                          entry["exclude"]), (self.v["block_id"], self.v["set"], 1, [50, 50], [False, False]))
         self.assertEqual(entry["key_id_mldsa87"], self.v["mldsa87"]["key_id"])
+
+    def test_an_exclusion_is_signed_and_logged(self):
+        excluded = v2_vector(1)
+        cloud = self.run_v2(weights=[100, 0], exclude=[False, True])
+        self.assertEqual(len(cloud.published), 1)
+        network, block, trigger, bid, seq = cloud.published[0]
+        self.assertEqual(block.hex(), excluded["block_hex"])
+        self.assertEqual(bid, excluded["block_id"])
+        self.assertEqual(sign.parse_block_v2(block)["exclude"], [False, True])
+        self.assertEqual((self.logged[0]["weights"], self.logged[0]["exclude"]), ([100, 0], [False, True]))
+        # The same weights without the exclusion (a soft drain) are another transcript, so the
+        # stand-in has no signature for them: refused, nothing published.
+        cloud = self.FakeCloud(self.v, self.dir)
+        with self.assertRaises(sign.Refused):
+            self.run_v2(cloud=cloud, weights=[100, 0], exclude=[False, False])
+        self.assertEqual(cloud.published, [])
+        # An excluded relay with a weight is refused before anything is signed.
+        cloud = self.FakeCloud(self.v, self.dir)
+        cloud.sign = lambda msg: self.fail("signed")
+        with self.assertRaisesRegex(sign.Refused, "weight 0"):
+            self.run_v2(cloud=cloud, weights=[50, 50], exclude=[True, False])
+
+    def test_an_exclusion_must_leave_an_envelope_source(self):
+        ok = sign.check_envelope_source_left
+        a1, a2 = "https://relay-a.example/one", "https://relay-a.example/two"
+        b, c = "https://relay-b.example/relay", "https://relay-c.example/relay"
+        # Distinct hosts: any exclusion of n-1 leaves a source.
+        ok([a1, b], [True, False])
+        ok([a1, b, c], [True, True, False])
+        # Two relays on one host beside another host: excluding one of them leaves the other host.
+        ok([a1, a2, b], [True, False, False])
+        # Every host with an excluded relay: refused (no source for the block that lifts it).
+        for relays, exclude in (([a1, a2], [True, False]), ([a1, a2, b], [True, False, True]),
+                                ([a1, a2, b, c], [False, True, True, True])):
+            with self.subTest(relays=relays, exclude=exclude), \
+                    self.assertRaisesRegex(sign.Refused, "envelope URL of its own"):
+                ok(relays, exclude)
+        # The same host on another port is another origin.
+        ok(["https://relay-a.example/relay", "https://relay-a.example:8443/relay"], [True, False])
+        # Nothing excluded: always fine.
+        ok([a1, a2], [False, False])
+
+    def test_no_source_left_signs_nothing(self):
+        cloud = self.FakeCloud(self.v, self.dir)
+        cloud.sign = lambda msg: self.fail("signed")
+        with self.assertRaisesRegex(sign.Refused, "envelope URL of its own"):
+            self.run_v2(cloud=cloud, relays=["https://relay-a.example/one", "https://relay-a.example/two"],
+                        weights=[100, 0], exclude=[False, True])
+        self.assertEqual((self.logged, cloud.published), ([], []))
 
     def test_bad_signature_publishes_nothing(self):
         for kwargs in (dict(weights=[70, 30]), dict(ml_pub=bytes(2592)), dict(weights=[100]),
@@ -823,12 +971,15 @@ class V2Config(unittest.TestCase):
         return e
 
     def test_repository_file(self):
-        conf = sign.load_v2_config(os.path.join(HERE, "..", "keys", "v2.json"))
-        self.assertIsNone(conf["mainnet"])
-        gen, ed, ml = conf["testnet"]
-        self.assertEqual(gen, 1)
-        self.assertEqual(ed, sign.key_id_v2(sign.read_pub(os.path.join(HERE, "..", "keys", "testnet.pub"))))
-        self.assertEqual(ml.hex(), load_json("relay-weights-v2-test-vector.json")["mldsa87"]["key_id"])
+        keys = os.path.join(HERE, "..", "keys")
+        conf = sign.load_v2_config(os.path.join(keys, "v2.json"))
+        for network in ("mainnet", "testnet"):
+            gen, ed, ml = conf[network]
+            self.assertEqual(gen, 1)
+            self.assertEqual(ed, sign.key_id_v2(sign.read_pub(os.path.join(keys, f"{network}.pub"))))
+            self.assertEqual(ml, sign.key_id_v2(sign.read_pub_mldsa(os.path.join(keys, f"{network}.mldsa87.pub"))))
+        self.assertEqual(conf["testnet"][2].hex(), load_json("mldsa87-signing-service-vector.json")["key_id"])
+        self.assertNotEqual(conf["mainnet"][2], conf["testnet"][2])
 
     def test_valid(self):
         conf = self.load({"mainnet": {"enabled": False}, "testnet": self.entry(key_generation=3)})
@@ -866,11 +1017,11 @@ def _git(*args, cwd=None):
 class EndToEnd(unittest.TestCase):
     """sign_all on a real git tree with a local origin (main and signing-log), the real
     append_log, and a stand-in for the signing service: the Ed25519 test seed of the v2 vector
-    for both networks, and the vector's ML-DSA-87 signature for the vector's mu. The clock is
-    the vector's seq, so the testnet v2 block is the vector's block."""
+    for both networks, and the vector's ML-DSA-87 signatures for the mu of its blocks. The clock
+    is the vector's seq, so the testnet v2 block is the vector's block."""
 
     def setUp(self):
-        self.v = load_json("relay-weights-v2-test-vector.json")
+        self.v = v2_vector()
         self.tmp = tempfile.mkdtemp()
         der = os.path.join(self.tmp, "k.der")
         with open(der, "wb") as f:
@@ -903,8 +1054,9 @@ class EndToEnd(unittest.TestCase):
             p.stop()
         shutil.rmtree(self.tmp)
 
-    def tree(self, v2=None, ml_keys=("testnet",)):
-        """A checkout of main with both networks at [50, 50], pushed to a fresh origin."""
+    def tree(self, v2=None, ml_keys=("testnet",), files=None):
+        """A checkout of main with both networks at [50, 50] (or the weights files `files`, by
+        network), pushed to a fresh origin."""
         n = len(os.listdir(self.tmp))
         origin, root = os.path.join(self.tmp, f"origin{n}.git"), os.path.join(self.tmp, f"root{n}")
         _git("init", "-q", "--bare", "-b", "main", origin)
@@ -913,7 +1065,7 @@ class EndToEnd(unittest.TestCase):
             os.makedirs(os.path.join(root, d))
         for net in sign.NETWORKS:
             with open(os.path.join(root, "relay-weights", f"{net}.json"), "w") as f:
-                f.write('{"weights":[50,50]}\n')
+                f.write((files or {}).get(net, '{"weights":[50,50]}') + "\n")
             with open(os.path.join(root, "keys", f"{net}.pub"), "w") as f:
                 f.write(self.ed_pub.hex() + "\n")
         for net in ml_keys:
@@ -958,9 +1110,7 @@ class EndToEnd(unittest.TestCase):
             def sign_mldsa87(self, mu):
                 if test.ml_mode == "raise":
                     raise sign.Refused("sign ML-DSA-87 failed (exit 255)")
-                if mu.hex() != test.v["mldsa87"]["mu_hex"]:
-                    return bytes(4627)
-                return bytes.fromhex(test.v["mldsa87"]["signature_hex"])
+                return v2_signatures().get(mu.hex(), bytes(4627))
 
             def publish(self, net, body, trigger, bid, seq):
                 test.events.append(("publish", net, body))
@@ -1042,6 +1192,48 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("publish_v2", [e[0] for e in self.events])
         self.assertIn("testnet v2: refused: v2 ML-DSA-87 signature does not verify", out)
         self.assertEqual([x.get("v", 1) for x in self.log_lines(origin)], [1, 1, 2, 1, 1])
+
+    def test_an_exclusion_reaches_v2_and_v1_drains(self):
+        files = {"testnet": '{"weights":[100,0],"exclude":[false,true],"exclude_ack":true}'}
+        root, origin, commit = self.tree({"mainnet": {"enabled": False}, "testnet": self.enabled()}, files=files)
+        ok, out = self.run_all(root, commit)
+        self.assertTrue(ok, out)
+        excluded = v2_vector(1)
+        self.assertEqual(self.events[-1], ("publish_v2", "testnet", bytes.fromhex(excluded["block_hex"])))
+        # The v1 block carries the weight 0 (a drain); v1 has no exclusion.
+        v1 = {e[1]: json.loads(e[2]) for e in self.events if e[0] == "publish"}
+        self.assertEqual((v1["testnet"]["weights"], v1["mainnet"]["weights"]), ([100, 0], [50, 50]))
+        self.assertNotIn("exclude", v1["testnet"])
+        lines = self.log_lines(origin)
+        self.assertEqual([x.get("exclude") for x in lines], [None, None, [False, True]])
+
+    def test_an_exclusion_without_v2_fails_the_run_after_v1(self):
+        files = {"mainnet": '{"weights":[100,0],"exclude":[false,true],"exclude_ack":true}'}
+        root, origin, commit = self.tree({"mainnet": {"enabled": False}, "testnet": self.enabled()}, files=files)
+        ok, out = self.run_all(root, commit)
+        self.assertFalse(ok)
+        self.assertIn("mainnet v2: refused: exclude is set but v2 is off for this network", out)
+        v1 = {e[1]: json.loads(e[2]) for e in self.events if e[0] == "publish"}
+        self.assertEqual(v1["mainnet"]["weights"], [100, 0])
+        self.assertEqual(self.events[-1], ("publish_v2", "testnet", bytes.fromhex(self.v["block_hex"])))
+
+    def test_an_exclusion_without_the_acknowledgement_signs_nothing_for_its_network(self):
+        files = {"testnet": '{"weights":[100,0],"exclude":[false,true]}'}
+        root, origin, commit = self.tree({"mainnet": {"enabled": False}, "testnet": self.enabled()}, files=files)
+        ok, out = self.run_all(root, commit)
+        self.assertFalse(ok)
+        self.assertIn('testnet: refused: an exclusion needs "exclude_ack": true', out)
+        self.assertEqual([e[1] for e in self.events if e[0] == "publish"], ["mainnet"])
+        self.assertNotIn("publish_v2", [e[0] for e in self.events])
+
+    def test_a_malformed_exclusion_signs_nothing_for_its_network(self):
+        files = {"testnet": '{"weights":[50,50],"exclude":[false,true],"exclude_ack":true}'}
+        root, origin, commit = self.tree({"mainnet": {"enabled": False}, "testnet": self.enabled()}, files=files)
+        ok, out = self.run_all(root, commit)
+        self.assertFalse(ok)
+        self.assertIn("testnet: refused: an excluded relay must have weight 0", out)
+        self.assertEqual([e[1] for e in self.events if e[0] == "publish"], ["mainnet"])
+        self.assertNotIn("publish_v2", [e[0] for e in self.events])
 
     def test_mldsa_signing_failure_keeps_v1(self):
         root, origin, commit = self.tree({"mainnet": self.enabled(), "testnet": self.enabled()},
