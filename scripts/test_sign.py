@@ -971,12 +971,15 @@ class V2Config(unittest.TestCase):
         return e
 
     def test_repository_file(self):
-        conf = sign.load_v2_config(os.path.join(HERE, "..", "keys", "v2.json"))
-        self.assertIsNone(conf["mainnet"])
-        gen, ed, ml = conf["testnet"]
-        self.assertEqual(gen, 1)
-        self.assertEqual(ed, sign.key_id_v2(sign.read_pub(os.path.join(HERE, "..", "keys", "testnet.pub"))))
-        self.assertEqual(ml.hex(), load_json("mldsa87-signing-service-vector.json")["key_id"])
+        keys = os.path.join(HERE, "..", "keys")
+        conf = sign.load_v2_config(os.path.join(keys, "v2.json"))
+        for network in ("mainnet", "testnet"):
+            gen, ed, ml = conf[network]
+            self.assertEqual(gen, 1)
+            self.assertEqual(ed, sign.key_id_v2(sign.read_pub(os.path.join(keys, f"{network}.pub"))))
+            self.assertEqual(ml, sign.key_id_v2(sign.read_pub_mldsa(os.path.join(keys, f"{network}.mldsa87.pub"))))
+        self.assertEqual(conf["testnet"][2].hex(), load_json("mldsa87-signing-service-vector.json")["key_id"])
+        self.assertNotEqual(conf["mainnet"][2], conf["testnet"][2])
 
     def test_valid(self):
         conf = self.load({"mainnet": {"enabled": False}, "testnet": self.entry(key_generation=3)})
