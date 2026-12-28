@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # GitHub Actions of the workflows (pinned by commit SHA with a version comment).
+  # The scripts use the Python standard library only, so there is no pip manifest
+  # to watch; add a pip entry here together with a first requirements file.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
