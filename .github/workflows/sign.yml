@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   sign:
-    if: github.ref == 'refs/heads/main'
+    # Only the public repository signs; a copy elsewhere skips instead of failing.
+    if: github.repository == 'zodl-inc/ohttp-relay-weights' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # contents: write for the push to branch signing-log, id-token: write for the signing role.
